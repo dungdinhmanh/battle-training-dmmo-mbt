@@ -1,14 +1,16 @@
-// battle.training — Armor controller (Season 3 s3.0.1 aware)
-// Replay-driven tactics: whole squad takes the highest-weight point first, then
-// splits a garrison + flank captures once the point is safely held, with sticky
-// roles (no objective oscillation) and backfill when a garrison dies.
-// BFS distance fields, slot formation around a point, target leading with
-// halt-to-aim at range, close-range fire on the move, friendly-fire aware firing,
-// artillery evasion and finite-ammo resupply.
+// battle.training — Armor controller (Season 3 s3.0.1)
+// Leaderboard meta mode: drafts 2 missile carriers + 2 drones (the composition
+// used by every top-20 bot); drones hold steady LOS for 50-tick locks; missiles
+// focus-fire high-value targets (missile > artillery > spotter drone > MBT/APC),
+// double-tap hard targets, preempt lower-value locks, kite ground threats and
+// hold the central objective. Falls back to 3x MBT tactics on rulesets without
+// missile/drone: whole squad takes the highest-weight point first, then splits
+// a garrison + flank captures with sticky roles, fixed aiming and resupply.
 
 const FP = 65536;
 const FULL = 4096;
 const DRAFT = ["mbt", "mbt", "mbt"];
+const META_DRAFT = ["missile", "missile", "drone", "drone"];
 
 let R = null;
 let MAP = null;
@@ -20,6 +22,22 @@ let FIELDS = [];
 let LOCK_OPEN = 0;
 let CENTER_W = 4;
 let HAS_CENTER_LOCK = false;
+
+// Season 3 leaderboard meta: 2 missile carriers + 2 spotting drones.
+let META = false;
+let CENTER_IDX = -1;
+let FOE_SPAWN = null;
+let ATK_DIR = { x: 1, y: 0 };
+let ATK_PERP = { x: 0, y: 1 };
+let MAP_CENTER_P = [0, 0];
+let META_OBJ = -1;
+let META_FLANK_HELD_AT = 0;
+let META_HAD_FLANK = false;
+const DRONE_WING = new Map();
+const SEEN_KINDS = new Set();
+const META_TARGET = new Map();
+const META_RESUPPLY = new Set();
+const ENEMY_MEM = new Map();
 
 const stall = new Map();
 const ASSIGNED = new Map();
@@ -515,15 +533,446 @@ function droneMove(u, spec, o, order) {
   order.throttle = Math.abs(d) > 300 ? Math.round(FP * 0.35) : FP;
 }
 
+function setupMeta(h) {
+  const cx = Math.round((W / 2) * FP), cy = Math.round((H / 2) * FP);
+  MAP_CENTER_P = [cx, cy];
+  CENTER_IDX = -1;
+  let best = Infinity;
+  for (let i = 0; i < h.objectives.length; i++) {
+    const ob = h.objectives[i];
+    const d = Math.hypot(ob.x - cx, ob.y - cy);
+    if (d < best) { best = d; CENTER_IDX = i; }
+  }
+  if (CENTER_IDX < 0 || best > 12 * FP) {
+    let bw = -1;
+    CENTER_IDX = -1;
+    for (let i = 0; i < h.objectives.length; i++) {
+      if (h.objectives[i].weight > bw) { bw = h.objectives[i].weight; CENTER_IDX = i; }
+    }
+  }
+  const sp0 = MAP.spawns ? MAP.spawns[SIDE] : null;
+  const sp1 = MAP.spawns ? MAP.spawns[1 - SIDE] : null;
+  if (sp0 && sp1) {
+    const dx = sp1[0] - sp0[0], dy = sp1[1] - sp0[1];
+    const len = Math.hypot(dx, dy) || 1;
+    ATK_DIR = { x: dx / len, y: dy / len };
+    ATK_PERP = { x: -ATK_DIR.y, y: ATK_DIR.x };
+    FOE_SPAWN = [Math.round((sp1[0] + 0.5) * FP), Math.round((sp1[1] + 0.5) * FP)];
+  } else {
+    ATK_DIR = { x: SIDE ? -1 : 1, y: 0 };
+    ATK_PERP = { x: 0, y: 1 };
+    FOE_SPAWN = [cx, cy];
+  }
+  DRONE_WING.clear();
+  const ds = (h.units || []).filter(u => u.kind === "drone").slice().sort((a, b) => a.id - b.id);
+  for (let i = 0; i < ds.length; i++) DRONE_WING.set(ds[i].id, i % 2 === 0 ? -1 : 1);
+  SEEN_KINDS.clear();
+  META_TARGET.clear();
+  META_RESUPPLY.clear();
+  ENEMY_MEM.clear();
+  META_OBJ = -1;
+  META_FLANK_HELD_AT = 0;
+  META_HAD_FLANK = false;
+}
+
+function pickMetaObjectiveInitial(o) {
+  const n = o.objectives.length;
+  if (!n) return -1;
+  const center = CENTER_IDX;
+  let maxFlank = 0;
+  for (let i = 0; i < n; i++) if (i !== center) maxFlank = Math.max(maxFlank, o.objectives[i].weight);
+  if (center >= 0 && center < n) return center;
+  const from = HOME || MAP_CENTER_P;
+  const fromObj = { x: from[0], y: from[1] };
+  let best = -1, bestScore = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (i === center) continue;
+    const ob = o.objectives[i];
+    if (ob.weight < (maxFlank >= 2 ? 2 : 1)) continue;
+    const d = fieldAt(FIELDS[i], fromObj);
+    const score = ob.weight * 100 - d;
+    if (score > bestScore) { bestScore = score; best = i; }
+  }
+  if (best >= 0) return best;
+  if (center >= 0 && center < n) return center;
+  best = 0;
+  for (let i = 1; i < n; i++) if (o.objectives[i].weight > o.objectives[best].weight) best = i;
+  return best;
+}
+
+function updateMetaObjective(o) {
+  const n = o.objectives.length;
+  if (!n) { META_OBJ = -1; return; }
+  if (META_OBJ < 0 || META_OBJ >= n) {
+    META_OBJ = pickMetaObjectiveInitial(o);
+    META_FLANK_HELD_AT = 0;
+    META_HAD_FLANK = false;
+    return;
+  }
+  const center = CENTER_IDX;
+  if (center < 0 || center >= n || META_OBJ === center) return;
+  if (!HAS_CENTER_LOCK || o.tick < LOCK_OPEN) return;
+  const cur = o.objectives[META_OBJ];
+  const held = cur.owner === SIDE && cur.state === "held";
+  if (held) {
+    META_HAD_FLANK = true;
+    if (!META_FLANK_HELD_AT) META_FLANK_HELD_AT = o.tick;
+  }
+  if (META_HAD_FLANK && !held && o.tick > META_FLANK_HELD_AT + 100) META_OBJ = center;
+  else if (held && o.tick - META_FLANK_HELD_AT >= 600) META_OBJ = center;
+  else if (o.tick >= 2000) META_OBJ = center;
+}
+
+function metaSoftKind(kind) {
+  return kind === "drone" || kind === "scout";
+}
+
+function metaTargetPriority(kind) {
+  if (kind === "missile") return 100;
+  if (kind === "artillery") return 90;
+  if (kind === "drone") return SEEN_KINDS.has("missile") ? 85 : 45;
+  if (kind === "mbt") return 70;
+  if (kind === "apc") return 60;
+  if (kind === "scout") return 50;
+  return 40;
+}
+
+function assignMetaTargets(o, missiles, contacts) {
+  const gun = R.units.missile.gun;
+  const minR = gun.minRange / FP, maxR = gun.maxRange / FP;
+  const live = new Set(missiles.map(u => u.id));
+  for (const id of Array.from(META_TARGET.keys())) if (!live.has(id)) META_TARGET.delete(id);
+  // keep valid sticky targets (visible, alive, ammo available), even while reloading
+  for (const u of missiles) {
+    if (u.ammo === 0) { META_TARGET.delete(u.id); continue; }
+    const tid = META_TARGET.get(u.id);
+    if (tid === undefined) continue;
+    const c = contacts.find(x => x.id === tid);
+    if (!c) META_TARGET.delete(u.id);
+  }
+  // Preempt a lower-value sticky target when a clearly higher-value contact
+  // (enemy missile carrier, artillery, or a spotting drone once missiles are seen)
+  // becomes visible in range.
+  for (const u of missiles) {
+    if (u.ammo === 0) continue;
+    const tid = META_TARGET.get(u.id);
+    if (tid === undefined) continue;
+    const cur = contacts.find(x => x.id === tid);
+    if (!cur) continue;
+    const curPri = metaTargetPriority(cur.kind);
+    let best = null, bestPri = curPri + 14;
+    for (const c of contacts) {
+      if (c.id === tid) continue;
+      const pri = metaTargetPriority(c.kind);
+      if (pri <= bestPri) continue;
+      const d = Math.hypot(c.x - u.x, c.y - u.y) / FP;
+      if (d < minR - 2 || d > maxR + 4) continue;
+      let others = 0;
+      for (const [mid, mt] of META_TARGET) if (mt === c.id && mid !== u.id) others++;
+      const cap = metaSoftKind(c.kind) ? 1 : 2;
+      if (others >= cap) continue;
+      bestPri = pri;
+      best = c;
+    }
+    if (best) META_TARGET.set(u.id, best.id);
+  }
+  const assigned = new Map();
+  for (const [mid, tid] of META_TARGET) {
+    if (!assigned.has(tid)) assigned.set(tid, []);
+    assigned.get(tid).push(mid);
+  }
+  // never waste two missiles on a one-shot target
+  for (const [tid, ids] of Array.from(assigned.entries())) {
+    const c = contacts.find(x => x.id === tid);
+    if (!c) continue;
+    if (metaSoftKind(c.kind) && ids.length > 1) {
+      const byId = new Map(missiles.map(u => [u.id, u]));
+      ids.sort((a, b) => {
+        const ua = byId.get(a), ub = byId.get(b);
+        const la = ua && ua.lockTarget === tid ? ua.lockTicks : -1;
+        const lb = ub && ub.lockTarget === tid ? ub.lockTicks : -1;
+        if (lb !== la) return lb - la;
+        return a - b;
+      });
+      for (let i = 1; i < ids.length; i++) META_TARGET.delete(ids[i]);
+      assigned.set(tid, [ids[0]]);
+    }
+  }
+  // assign remaining missiles to the highest-value visible target
+  for (const u of missiles) {
+    if (META_TARGET.has(u.id) || u.ammo === 0) continue;
+    const cands = [];
+    for (const c of contacts) {
+      const d = Math.hypot(c.x - u.x, c.y - u.y) / FP;
+      if (d < minR - 2 || d > maxR + 4) continue;
+      cands.push({ c, d });
+    }
+    cands.sort((a, b) => {
+      const pa = metaTargetPriority(a.c.kind) * 10000 - a.d * 10;
+      const pb = metaTargetPriority(b.c.kind) * 10000 - b.d * 10;
+      return pb - pa;
+    });
+    for (const it of cands) {
+      const c = it.c;
+      const cnt = (assigned.get(c.id) || []).length;
+      const cap = metaSoftKind(c.kind) ? 1 : 2;
+      if (cnt >= cap) continue;
+      META_TARGET.set(u.id, c.id);
+      if (!assigned.has(c.id)) assigned.set(c.id, []);
+      assigned.get(c.id).push(u.id);
+      break;
+    }
+  }
+}
+
+function metaSlot(u, ob, missiles) {
+  const sorted = missiles.slice().sort((a, b) => a.id - b.id);
+  const idx = sorted.findIndex(v => v.id === u.id);
+  const n = sorted.length;
+  if (n <= 1) return [ob.x, ob.y];
+  const off = Math.min(ob.radius * 0.35, FP * 2.0);
+  const sgn = idx === 0 ? -1 : 1;
+  return [
+    clamp(Math.round(ob.x + ATK_PERP.x * off * sgn), FP * 0.5, (W - 0.5) * FP),
+    clamp(Math.round(ob.y + ATK_PERP.y * off * sgn), FP * 0.5, (H - 0.5) * FP),
+  ];
+}
+
+function metaDroneOrder(d, spec, o, contacts, centroid, order) {
+  let gx, gy;
+  const wing = DRONE_WING.get(d.id) || ((d.id & 1) ? 1 : -1);
+  if (contacts.length) {
+    let focal = contacts[0], bd = Infinity;
+    for (const c of contacts) {
+      const dd = Math.hypot(c.x - centroid[0], c.y - centroid[1]);
+      if (dd < bd) { bd = dd; focal = c; }
+    }
+    const seesAny = contacts.some(c => c.seenBy && c.seenBy.indexOf(d.id) >= 0);
+    const rad = (focal.kind === "scout" || focal.kind === "apc" || focal.kind === "engineer") ? 24 : 21;
+    let dx = d.x - focal.x, dy = d.y - focal.y;
+    let dist = Math.hypot(dx, dy) / FP;
+    if (dist < 0.5) {
+      const a0 = (wing > 0 ? 0.9 : -0.9) + (d.id * 0.7);
+      dx = Math.cos(a0); dy = Math.sin(a0); dist = 1;
+    }
+    const bearing = Math.atan2(dy, dx);
+    // Hold the current bearing and distance so LOS stays continuous for the 50-tick
+    // missile lock. If this drone currently sees an enemy, do not back off; if it
+    // sees nothing, close in along the bearing to reacquire.
+    const wantR = seesAny ? clamp(dist, 7, rad) : 10;
+    gx = focal.x + Math.cos(bearing) * wantR * FP;
+    gy = focal.y + Math.sin(bearing) * wantR * FP;
+    // stay outside anti-air gun range of nearby scouts/APCs/engineers
+    for (const c of contacts) {
+      const safe = c.kind === "scout" ? 21 : (c.kind === "apc" ? 17 : (c.kind === "engineer" || c.kind === "artillery") ? 11 : 0);
+      if (!safe) continue;
+      const ddx = gx - c.x, ddy = gy - c.y;
+      const dd = Math.hypot(ddx, ddy) / FP;
+      if (dd < safe) {
+        const ang = dd > 0.01 ? Math.atan2(ddy, ddx) : bearing;
+        gx = c.x + Math.cos(ang) * safe * FP;
+        gy = c.y + Math.sin(ang) * safe * FP;
+      }
+    }
+  } else {
+    gx = MAP_CENTER_P[0] + ATK_PERP.x * wing * 10 * FP + ATK_DIR.x * 5 * FP;
+    gy = MAP_CENTER_P[1] + ATK_PERP.y * wing * 10 * FP + ATK_DIR.y * 5 * FP;
+    const dd = Math.hypot(gx - d.x, gy - d.y) / FP;
+    if (dd < 3) {
+      const ang = o.tick * 0.02 + (wing > 0 ? Math.PI : 0) + d.id;
+      gx += Math.cos(ang) * 6 * FP;
+      gy += Math.sin(ang) * 6 * FP;
+    }
+  }
+  gx = clamp(gx, FP * 1, (W - 1) * FP);
+  gy = clamp(gy, FP * 1, (H - 1) * FP);
+  if (Math.hypot(gx - d.x, gy - d.y) <= FP * 1.5) {
+    order.steer = 0;
+    order.throttle = 0;
+    return;
+  }
+  const want = angleTo(d.x, d.y, gx, gy);
+  const da = angDiff(d.heading, want);
+  order.steer = clamp(Math.round((da * FP) / Math.max(1, spec.turnRate)), -FP, FP);
+  order.throttle = Math.abs(da) > 512 ? Math.round(FP * 0.35) : FP;
+}
+
+function tickMeta(o) {
+  const orders = [];
+  const contacts = o.contacts || [];
+  for (const c of contacts) {
+    SEEN_KINDS.add(c.kind);
+    ENEMY_MEM.set(c.id, { id: c.id, kind: c.kind, x: c.x, y: c.y, tick: o.tick });
+  }
+  for (const [id, m] of Array.from(ENEMY_MEM.entries())) {
+    if (o.tick - m.tick > 320) ENEMY_MEM.delete(id);
+  }
+  const missiles = o.units.filter(u => u.alive && u.kind === "missile").slice().sort((a, b) => a.id - b.id);
+  const drones = o.units.filter(u => u.alive && u.kind === "drone").slice().sort((a, b) => a.id - b.id);
+  updateMetaObjective(o);
+  assignMetaTargets(o, missiles, contacts);
+
+  let cx = MAP_CENTER_P[0], cy = MAP_CENTER_P[1];
+  if (missiles.length) {
+    cx = 0; cy = 0;
+    for (const m of missiles) { cx += m.x; cy += m.y; }
+    cx /= missiles.length; cy /= missiles.length;
+  } else if (drones.length) {
+    cx = 0; cy = 0;
+    for (const d of drones) { cx += d.x; cy += d.y; }
+    cx /= drones.length; cy /= drones.length;
+  }
+  for (const d of drones) {
+    const order = { id: d.id };
+    if (o.canMove) metaDroneOrder(d, R.units.drone, o, contacts, [cx, cy], order);
+    orders.push(order);
+  }
+
+  const spec = R.units.missile;
+  const gun = spec.gun;
+  const minR = gun.minRange / FP;
+  const maxR = gun.maxRange / FP;
+  for (const u of missiles) {
+    const order = { id: u.id };
+    if (spec.ammo > 0) {
+      if (u.ammo === 0) META_RESUPPLY.add(u.id);
+      else if (META_RESUPPLY.has(u.id) && u.ammo >= Math.max(3, Math.ceil(spec.ammo / 2))) META_RESUPPLY.delete(u.id);
+    }
+    // target lock & fire
+    const tid = META_TARGET.get(u.id);
+    const c = tid !== undefined ? contacts.find(x => x.id === tid) : null;
+    if (c) {
+      order.target = c.id;
+      const d = Math.hypot(c.x - u.x, c.y - u.y) / FP;
+      const lockAfter = u.lockTarget === c.id ? u.lockTicks + 1 : 1;
+      if (u.reload === 0 && u.ammo !== 0 && lockAfter >= gun.lockTicks && d >= minR && d <= maxR) {
+        order.fire = true;
+      }
+    }
+    // movement
+    if (o.canMove) {
+      let st = stall.get(u.id);
+      if (!st) { st = { blockedN: 0, rev: 0, side: 1 }; stall.set(u.id, st); }
+      if (u.blocked) st.blockedN++; else st.blockedN = 0;
+      if (st.blockedN >= 2 && st.rev <= 0) {
+        st.rev = 14;
+        st.side = ((u.id + (o.tick >> 4)) & 1) ? 1 : -1;
+      }
+      let reversing = false;
+      if (st.rev > 0) {
+        reversing = true;
+        st.rev--;
+        order.throttle = -Math.round(FP * 0.7);
+        order.steer = st.side * FP;
+      }
+      if (!reversing) {
+        let threat = null, bestMargin = 0;
+        const seenIds = new Set();
+        for (const k of contacts) {
+          if (k.kind === "drone") continue;
+          seenIds.add(k.id);
+          const d = Math.hypot(k.x - u.x, k.y - u.y) / FP;
+          let th = 12;
+          if (k.kind === "mbt") th = 33;
+          else if (k.kind === "apc") th = 18;
+          else if (k.kind === "scout") th = 18;
+          else if (k.kind === "engineer") th = 15;
+          else if (k.kind === "artillery") th = 12;
+          else if (k.kind === "missile") th = 8;
+          const margin = d - th;
+          if (margin < bestMargin) { bestMargin = margin; threat = k; }
+        }
+        // remember recently seen enemies so a brief LOS loss does not walk us into them
+        for (const m of ENEMY_MEM.values()) {
+          if (seenIds.has(m.id) || m.kind === "drone") continue;
+          const d = Math.hypot(m.x - u.x, m.y - u.y) / FP;
+          let th = 10;
+          if (m.kind === "mbt") th = 30;
+          else if (m.kind === "apc") th = 15;
+          else if (m.kind === "scout") th = 15;
+          else if (m.kind === "engineer") th = 12;
+          else if (m.kind === "artillery") th = 10;
+          else if (m.kind === "missile") th = 7;
+          const margin = d - th;
+          if (margin < bestMargin) { bestMargin = margin; threat = m; }
+        }
+        if (threat) {
+          // retreat while staying in missile range and avoiding impassable tiles / map edges
+          const away = angleTo(threat.x, threat.y, u.x, u.y);
+          let gx = 0, gy = 0;
+          for (const off of [0, 683, -683, 1366, -1366]) {
+            const a = (away + off) & (FULL - 1);
+            const tx = clamp(u.x + cosA(a) * FP * 12, FP * 2, (W - 2) * FP);
+            const ty = clamp(u.y + sinA(a) * FP * 12, FP * 2, (H - 2) * FP);
+            if (passableFP(u.x + cosA(a) * FP * 2.5, u.y + sinA(a) * FP * 2.5) &&
+                passableFP(u.x + cosA(a) * FP * 4.5, u.y + sinA(a) * FP * 4.5)) {
+              gx = tx; gy = ty;
+              break;
+            }
+          }
+          if (!gx && !gy) { gx = u.x + cosA(away) * FP * 6; gy = u.y + sinA(away) * FP * 6; }
+          const mv = steerTo(u, spec, gx, gy, o, true);
+          order.steer = mv.steer;
+          order.throttle = mv.throttle;
+        } else if (META_RESUPPLY.has(u.id) && HOME && HOME_FIELD) {
+          const dHome = Math.hypot(HOME[0] - u.x, HOME[1] - u.y) / FP;
+          if (dHome <= RESUPPLY_STOP) {
+            order.throttle = 0;
+            order.steer = 0;
+          } else {
+            const wp = waypoint(u, HOME_FIELD) || HOME;
+            const mv = steerTo(u, spec, wp[0], wp[1], o, true);
+            order.steer = mv.steer;
+            order.throttle = mv.throttle;
+          }
+        } else if (META_OBJ >= 0 && o.objectives[META_OBJ]) {
+          const ob = o.objectives[META_OBJ];
+          let goal = metaSlot(u, ob, missiles);
+          const centerClosed = HAS_CENTER_LOCK && META_OBJ === CENTER_IDX && o.tick < LOCK_OPEN;
+          if (centerClosed) {
+            const dC = Math.hypot(u.x - ob.x, u.y - ob.y) / FP;
+            const standR = Math.max(10, (ob.radius / FP) + 4);
+            if (dC < standR) {
+              const ang = angleTo(ob.x, ob.y, u.x, u.y);
+              goal = [ob.x + cosA(ang) * standR * FP, ob.y + sinA(ang) * standR * FP];
+            } else {
+              goal = [ob.x, ob.y];
+            }
+          }
+          const dGoal = Math.hypot(goal[0] - u.x, goal[1] - u.y) / FP;
+          const dOb = Math.hypot(ob.x - u.x, ob.y - u.y) / FP;
+          if (dGoal <= 0.7) {
+            order.throttle = 0;
+            order.steer = 0;
+          } else {
+            const wp = dOb > Math.max(7, (ob.radius / FP) * 1.25) ? (waypoint(u, FIELDS[META_OBJ]) || goal) : goal;
+            const mv = steerTo(u, spec, wp[0], wp[1], o, true);
+            order.steer = mv.steer;
+            order.throttle = mv.throttle;
+          }
+        }
+      }
+    }
+    orders.push(order);
+  }
+  const handled = new Set();
+  for (const u of missiles) handled.add(u.id);
+  for (const u of drones) handled.add(u.id);
+  for (const u of o.units) {
+    if (u.alive && !handled.has(u.id)) orders.push({ id: u.id, throttle: 0, steer: 0 });
+  }
+  return { units: orders };
+}
+
 globalThis.controller = {
   draft(h) {
     const d = h.draft;
     if (!d) return undefined;
-    const pick = DRAFT;
-    const cost = pick.reduce((c, k) => c + (d.costs[k] ?? 99), 0);
-    const legal = pick.length >= d.min && pick.length <= d.max && cost <= d.budget &&
+    const legalPick = (pick) => pick.length >= d.min && pick.length <= d.max &&
+      pick.reduce((c, k) => c + (d.costs[k] ?? 99), 0) <= d.budget &&
       pick.every(k => d.roster.includes(k));
-    return legal ? pick : undefined;
+    if (legalPick(META_DRAFT)) return META_DRAFT;
+    return legalPick(DRAFT) ? DRAFT : undefined;
   },
 
   hello(h) {
@@ -552,9 +1001,12 @@ globalThis.controller = {
       HOME_FIELD = buildField(sp[0], sp[1]);
     }
     stall.clear();
+    META = (h.units || []).some(u => u.kind === "missile") && (h.units || []).some(u => u.kind === "drone");
+    if (META) setupMeta(h);
   },
 
   tick(o) {
+    if (META) return tickMeta(o);
     const orders = [];
     updateAssignments(o);
     for (const u of o.units) {
