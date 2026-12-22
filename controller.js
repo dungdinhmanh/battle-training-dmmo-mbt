@@ -327,6 +327,35 @@ function objectiveChoice(u, o) {
   return best;
 }
 
+function assignObjectives(o) {
+  const counts = new Array(o.objectives.length).fill(0);
+  const res = new Map();
+  for (const u of o.units) {
+    if (!u.alive || u.kind === "drone") continue;
+    const tx = tileOf(u.x), ty = tileOf(u.y);
+    let best = -1, bs = -1;
+    for (let i = 0; i < o.objectives.length; i++) {
+      const ob = o.objectives[i];
+      if (HAS_CENTER_LOCK && ob.weight >= CENTER_W && o.tick < LOCK_OPEN) continue;
+      let fv = 999;
+      if (tx >= 0 && ty >= 0 && tx < W && ty < H) {
+        const rv = FIELDS[i][ty * W + tx];
+        if (rv < 65535) fv = rv;
+      }
+      let w = ob.weight * (u.kind === "apc" ? 2 : 1);
+      let score = w / (1 + fv * 0.08);
+      if (ob.owner === SIDE && ob.state === "held") score *= 0.12;
+      else if (ob.state === "contested") score *= 1.15;
+      const dC = Math.hypot(ob.x - u.x, ob.y - u.y) / FP;
+      if (dC <= (ob.radius / FP) * 0.85) score *= (ob.owner === SIDE && ob.state === "held") ? 3 : 6;
+      score /= (1 + counts[i] * 0.9);
+      if (score > bs) { bs = score; best = i; }
+    }
+    if (best >= 0) { counts[best]++; res.set(u.id, best); }
+  }
+  return res;
+}
+
 function engineerAbilities(u, o, order) {
   if (u.kind !== "engineer") return;
   const ch = u.charges || {};
@@ -401,6 +430,7 @@ globalThis.controller = {
 
   tick(o) {
     const orders = [];
+    const assign = assignObjectives(o);
     for (const u of o.units) {
       if (!u.alive) continue;
       const spec = R.units[u.kind];
@@ -445,7 +475,7 @@ globalThis.controller = {
             order.steer = mv.steer;
             order.throttle = FP;
           } else {
-            const oi = objectiveChoice(u, o);
+            const oi = assign.has(u.id) ? assign.get(u.id) : objectiveChoice(u, o);
             if (oi >= 0) {
               const ob = o.objectives[oi];
               const dC = Math.hypot(ob.x - u.x, ob.y - u.y) / FP;
