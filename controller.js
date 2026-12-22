@@ -1,6 +1,10 @@
 // battle.training — Armor controller (Season 3 s3.0.1 aware)
-// BFS distance fields per objective, gradient navigation, target leading,
-// friendly-fire aware firing, artillery evasion, basic roles.
+// Replay-driven tactics: whole squad takes the highest-weight point first, then
+// splits a garrison + flank captures once the point is safely held, with sticky
+// roles (no objective oscillation) and backfill when a garrison dies.
+// BFS distance fields, slot formation around a point, target leading with
+// halt-to-aim at range, close-range fire on the move, friendly-fire aware firing,
+// artillery evasion and finite-ammo resupply.
 
 const FP = 65536;
 const FULL = 4096;
@@ -18,6 +22,13 @@ let CENTER_W = 4;
 let HAS_CENTER_LOCK = false;
 
 const stall = new Map();
+const ASSIGNED = new Map();
+let PRIMARY = -1;
+let SPLIT_DONE = false;
+const resupplyMode = new Set();
+let HOME = null;
+let HOME_FIELD = null;
+const RESUPPLY_STOP = 0.75; // tiles from home centre
 let lastSmoke = -999;
 let lastMine = -999;
 
@@ -222,8 +233,10 @@ function pickTarget(list) {
 }
 
 function fireOrders(u, spec, o, order) {
+  // Returns true when the hull should hold still this tick to aim/fire cleanly.
+  let wantHalt = false;
   const contacts = o.contacts || [];
-  if (!contacts.length) return;
+  if (!contacts.length) return false;
   const gun = spec.gun || { mode: "none" };
 
   // Missile carrier (lock-on)
@@ -246,7 +259,7 @@ function fireOrders(u, spec, o, order) {
         order.fire = true;
       }
     }
-    return;
+    return false;
   }
 
   let mainFired = false;
@@ -259,11 +272,28 @@ function fireOrders(u, spec, o, order) {
       order.aimAt = pred;
       const err = Math.abs(angDiff(u.turret, angleTo(u.x, u.y, pred[0], pred[1])));
       const splashT = (gun.splash || 0) / FP;
-      if (u.reload === 0 && u.ammo !== 0 && err <= gun.aimTolerance &&
-          lineClear(u, pred[0], pred[1], o, 0.35) &&
-          !(splashT > 0 && nearFriend(pred[0], pred[1], u, o, splashT + 0.5))) {
-        order.fire = pred;
-        mainFired = true;
+      const clear = lineClear(u, pred[0], pred[1], o, 0.35) &&
+        !(splashT > 0 && nearFriend(pred[0], pred[1], u, o, splashT + 0.5));
+      if (u.reload === 0 && u.ammo !== 0 && clear) {
+        // Moving/turning the hull adds deterministic spread (mbt: ±3.5°).
+        // - stationary: wait for a tight turret alignment (half aimTolerance) and zero dispersion;
+        // - moving, close range: keep moving, target is big enough for the normal tolerance;
+        // - moving, far: stop the hull (throttle/steer 0), settle, then fire cleanly.
+        const dTgt = Math.hypot(pred[0] - u.x, pred[1] - u.y) / FP;
+        const aimTol = Math.max(2, Math.floor(gun.aimTolerance * 0.5));
+        const closeR = Math.min(8, maxR * 0.25);
+        if (u.speed === 0) {
+          wantHalt = true;
+          if (err <= aimTol) {
+            order.fire = pred;
+            mainFired = true;
+          }
+        } else if (dTgt <= closeR && err <= gun.aimTolerance) {
+          order.fire = pred;
+          mainFired = true;
+        } else {
+          wantHalt = true;
+        }
       }
     }
   } else if (gun.mode === "indirect") {
@@ -305,6 +335,7 @@ function fireOrders(u, spec, o, order) {
       }
     }
   }
+  return wantHalt;
 }
 
 function objectiveChoice(u, o) {
@@ -325,6 +356,119 @@ function objectiveChoice(u, o) {
     if (score > bs) { bs = score; best = i; }
   }
   return best;
+}
+
+function choosePrimary(o) {
+  const cx = (W - 1) / 2, cy = (H - 1) / 2;
+  let best = 0, bs = -Infinity;
+  for (let i = 0; i < o.objectives.length; i++) {
+    const ob = o.objectives[i];
+    const tcx = ob.x / FP, tcy = ob.y / FP;
+    // highest weight wins; ties go to the point closest to the map centre
+    const s = ob.weight * 1000 - Math.hypot(tcx - cx, tcy - cy);
+    if (s > bs) { bs = s; best = i; }
+  }
+  return best;
+}
+
+function updateAssignments(o) {
+  const alive = o.units.filter(u => u.alive && u.kind !== "drone");
+  const aliveIds = new Set(alive.map(u => u.id));
+  for (const id of Array.from(ASSIGNED.keys())) if (!aliveIds.has(id)) ASSIGNED.delete(id);
+  const m = o.objectives.length;
+  if (!m) return;
+  if (PRIMARY < 0 || PRIMARY >= m) PRIMARY = choosePrimary(o);
+
+  if (!SPLIT_DONE) {
+    // Phase 1: whole squad fights for the primary (highest-weight) point,
+    // even before the centre opens, so it captures immediately at tick 500.
+    for (const u of alive) ASSIGNED.set(u.id, PRIMARY);
+    const ob = o.objectives[PRIMARY];
+    if (alive.length >= 2 && ob.owner === SIDE && ob.state === "held") {
+      let enemyNear = false;
+      for (const c of o.contacts || []) {
+        if (Math.hypot(c.x - ob.x, c.y - ob.y) <= ob.radius + FP) { enemyNear = true; break; }
+      }
+      if (!enemyNear) {
+        const others = [];
+        for (let i = 0; i < m; i++) {
+          if (i === PRIMARY) continue;
+          const oo = o.objectives[i];
+          if (oo.owner === SIDE && oo.state === "held") continue;
+          others.push(i);
+        }
+        if (others.length) {
+          SPLIT_DONE = true;
+          // Keep the closest unit as garrison on the primary point.
+          let gar = null, gd = Infinity;
+          for (const u of alive) {
+            const d = Math.hypot(u.x - ob.x, u.y - ob.y);
+            if (d < gd) { gd = d; gar = u; }
+          }
+          const movers = alive.filter(u => u !== gar);
+          others.sort((a, b) => o.objectives[b].weight - o.objectives[a].weight);
+          const used = new Set();
+          for (const oi of others) {
+            let bestU = null, bd = Infinity;
+            for (const u of movers) {
+              if (used.has(u.id)) continue;
+              const d = fieldAt(FIELDS[oi], u);
+              if (d < bd) { bd = d; bestU = u; }
+            }
+            if (!bestU) break;
+            ASSIGNED.set(bestU.id, oi);
+            used.add(bestU.id);
+          }
+          for (const u of movers) if (!used.has(u.id)) ASSIGNED.set(u.id, PRIMARY);
+          if (gar) ASSIGNED.set(gar.id, PRIMARY);
+        }
+      }
+    }
+    return;
+  }
+
+  // Phase 2: sticky roles; only backfill a vacated higher-value point by
+  // pulling a unit off a lower-weight (non-engaged) point.
+  for (const u of alive) if (!ASSIGNED.has(u.id)) ASSIGNED.set(u.id, PRIMARY);
+  const covered = new Set();
+  for (const u of alive) covered.add(ASSIGNED.get(u.id));
+  for (let i = 0; i < m; i++) {
+    if (covered.has(i)) continue;
+    const w = o.objectives[i].weight;
+    let cand = null, bd = Infinity;
+    for (const u of alive) {
+      const cur = ASSIGNED.get(u.id);
+      if (cur === i) continue;
+      const cw = o.objectives[cur]?.weight ?? 0;
+      if (cw >= w) continue;
+      const cob = o.objectives[cur];
+      let engaged = false;
+      for (const c of o.contacts || []) {
+        if (Math.hypot(c.x - cob.x, c.y - cob.y) <= cob.radius) { engaged = true; break; }
+      }
+      if (engaged) continue;
+      const d = fieldAt(FIELDS[i], u);
+      if (d < bd) { bd = d; cand = u; }
+    }
+    if (cand) {
+      covered.delete(ASSIGNED.get(cand.id));
+      ASSIGNED.set(cand.id, i);
+      covered.add(i);
+    }
+  }
+}
+
+function holdPoint(u, o, ob, oi) {
+  const mates = [];
+  for (const v of o.units) {
+    if (v.alive && v.kind !== "drone" && ASSIGNED.get(v.id) === oi) mates.push(v);
+  }
+  if (mates.length <= 1) return [ob.x, ob.y];
+  mates.sort((a, b) => a.id - b.id);
+  const idx = Math.max(0, mates.findIndex(v => v.id === u.id));
+  const ang = ((idx * FULL) / mates.length + (SIDE ? FULL / 2 : 0)) & (FULL - 1);
+  const off = ob.radius * 0.45;
+  return [ob.x + Math.round(cosA(ang) * off), ob.y + Math.round(sinA(ang) * off)];
 }
 
 function engineerAbilities(u, o, order) {
@@ -396,11 +540,23 @@ globalThis.controller = {
     for (const ob of h.objectives) {
       FIELDS.push(buildField(tileOf(ob.x), tileOf(ob.y)));
     }
+    ASSIGNED.clear();
+    PRIMARY = -1;
+    SPLIT_DONE = false;
+    resupplyMode.clear();
+    HOME = null;
+    HOME_FIELD = null;
+    const sp = MAP.spawns && MAP.spawns[SIDE];
+    if (sp) {
+      HOME = [Math.round((sp[0] + 0.5) * FP), Math.round((sp[1] + 0.5) * FP)];
+      HOME_FIELD = buildField(sp[0], sp[1]);
+    }
     stall.clear();
   },
 
   tick(o) {
     const orders = [];
+    updateAssignments(o);
     for (const u of o.units) {
       if (!u.alive) continue;
       const spec = R.units[u.kind];
@@ -414,8 +570,31 @@ globalThis.controller = {
         st.side = ((u.id + (o.tick >> 4)) & 1) ? 1 : -1;
       }
 
-      // weapons (also sets aimAt)
-      fireOrders(u, spec, o, order);
+      // finite-ammo tanks: go home and park when empty
+      if (spec.ammo > 0) {
+        if (u.ammo === 0) resupplyMode.add(u.id);
+        else if (resupplyMode.has(u.id)) {
+          const want = Math.max(4, Math.ceil(spec.ammo / 3));
+          if (u.ammo >= want) resupplyMode.delete(u.id);
+        }
+      }
+      if (resupplyMode.has(u.id) && HOME && HOME_FIELD) {
+        const dHome = Math.hypot(HOME[0] - u.x, HOME[1] - u.y) / FP;
+        if (dHome <= RESUPPLY_STOP) {
+          order.throttle = 0;
+          order.steer = 0;
+        } else {
+          const wp = waypoint(u, HOME_FIELD) || HOME;
+          const mv = steerTo(u, spec, wp[0], wp[1], o, true);
+          order.steer = mv.steer;
+          order.throttle = mv.throttle;
+        }
+        orders.push(order);
+        continue;
+      }
+
+      // weapons (also sets aimAt); returns true when the hull should halt to shoot
+      const wantHalt = fireOrders(u, spec, o, order);
       engineerAbilities(u, o, order);
 
       let reversing = false;
@@ -444,33 +623,33 @@ globalThis.controller = {
             const mv = steerTo(u, spec, u.x + cosA(evadeAng) * FP * 8, u.y + sinA(evadeAng) * FP * 8, o, true);
             order.steer = mv.steer;
             order.throttle = FP;
+          } else if (wantHalt) {
+            // zero hull speed and zero steer -> zero MBT move dispersion
+            order.throttle = 0;
+            order.steer = 0;
           } else {
-            const oi = objectiveChoice(u, o);
+            let oi = ASSIGNED.has(u.id) ? ASSIGNED.get(u.id) : -1;
+            if (oi < 0) oi = objectiveChoice(u, o);
             if (oi >= 0) {
               const ob = o.objectives[oi];
-              const dC = Math.hypot(ob.x - u.x, ob.y - u.y) / FP;
-              const inside = dC <= (ob.radius / FP) * 0.8;
-              const lockedCenter = HAS_CENTER_LOCK && ob.weight >= CENTER_W && o.tick < LOCK_OPEN;
-              if (inside && !lockedCenter) {
-                // hold the point; creep to centre if needed
-                if (dC > (ob.radius / FP) * 0.45) {
-                  const mv = steerTo(u, spec, ob.x, ob.y, o, true);
-                  order.steer = mv.steer;
-                  order.throttle = Math.round(mv.throttle * 0.6);
-                } else {
-                  order.throttle = 0;
-                }
+              const target = holdPoint(u, o, ob, oi);
+              const dT = Math.hypot(target[0] - u.x, target[1] - u.y) / FP;
+              const rT = ob.radius / FP;
+              const single = target[0] === ob.x && target[1] === ob.y;
+              const stopR = single ? Math.max(0.8, rT * 0.45) : 0.8;
+              if (dT <= stopR) {
+                order.throttle = 0;
+                order.steer = 0;
               } else {
-                const wp = waypoint(u, FIELDS[oi]);
-                if (wp) {
-                  const mv = steerTo(u, spec, wp[0], wp[1], o, true);
-                  order.steer = mv.steer;
-                  order.throttle = mv.throttle;
+                let wp;
+                if ((single && dT < Math.max(4, rT * 1.1)) || (!single && dT < rT * 1.1)) {
+                  wp = target;
                 } else {
-                  const mv = steerTo(u, spec, ob.x, ob.y, o, true);
-                  order.steer = mv.steer;
-                  order.throttle = mv.throttle;
+                  wp = waypoint(u, FIELDS[oi]) || target;
                 }
+                const mv = steerTo(u, spec, wp[0], wp[1], o, true);
+                order.steer = mv.steer;
+                order.throttle = mv.throttle;
               }
             }
           }
