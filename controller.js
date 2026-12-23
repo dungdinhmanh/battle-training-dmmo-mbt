@@ -38,6 +38,8 @@ const SEEN_KINDS = new Set();
 const META_TARGET = new Map();
 const META_RESUPPLY = new Set();
 const ENEMY_MEM = new Map();
+const AIM_TRACK = new Map();
+let AIM_DELAY_TICKS = 0;
 
 const stall = new Map();
 const ASSIGNED = new Map();
@@ -250,6 +252,68 @@ function pickTarget(list) {
   return t;
 }
 
+function rememberContacts(o) {
+  for (const c of o.contacts || []) {
+    SEEN_KINDS.add(c.kind);
+    ENEMY_MEM.set(c.id, {
+      id: c.id,
+      kind: c.kind,
+      x: c.x,
+      y: c.y,
+      heading: c.heading || 0,
+      speed: c.speed || 0,
+      tick: o.tick,
+    });
+  }
+  for (const [id, m] of Array.from(ENEMY_MEM.entries())) {
+    if (o.tick - m.tick > 320) ENEMY_MEM.delete(id);
+  }
+}
+
+function predictedMemoryPoint(m, o) {
+  const age = Math.min(80, Math.max(0, o.tick - m.tick));
+  const x = clamp(Math.round(m.x + cosA(m.heading) * (m.speed || 0) * age), FP * 0.5, (W - 0.5) * FP);
+  const y = clamp(Math.round(m.y + sinA(m.heading) * (m.speed || 0) * age), FP * 0.5, (H - 0.5) * FP);
+  return [x, y];
+}
+
+function preaimPoint(u, spec, o) {
+  const gun = spec.gun || {};
+  if (gun.mode !== "direct" || gun.lockTicks || u.kind === "engineer" || u.kind === "drone") return null;
+  const maxR = (gun.maxRange || 0) / FP;
+  const minR = (gun.minRange || 0) / FP;
+  let best = null;
+  let bestScore = Infinity;
+  for (const m of ENEMY_MEM.values()) {
+    const age = o.tick - m.tick;
+    if (age > 120) continue;
+    const p = predictedMemoryPoint(m, o);
+    const d = Math.hypot(p[0] - u.x, p[1] - u.y) / FP;
+    if (d < minR || d > maxR) continue;
+    const score = age * 0.05 + d;
+    if (score < bestScore) {
+      bestScore = score;
+      best = p;
+    }
+  }
+  if (!best && FOE_SPAWN) {
+    const d = Math.hypot(FOE_SPAWN[0] - u.x, FOE_SPAWN[1] - u.y) / FP;
+    if (d >= minR && d <= maxR) best = FOE_SPAWN;
+  }
+  return best;
+}
+
+function trackAimTarget(u, tgt, o) {
+  let rec = AIM_TRACK.get(u.id);
+  if (!rec || rec.id !== tgt.id) {
+    rec = { id: tgt.id, firstTick: o.tick, lastTick: o.tick };
+  } else {
+    rec.lastTick = o.tick;
+  }
+  AIM_TRACK.set(u.id, rec);
+  return rec;
+}
+
 function fireOrders(u, spec, o, order) {
   // Returns true when the hull should hold still this tick to aim/fire cleanly.
   let wantHalt = false;
@@ -286,13 +350,15 @@ function fireOrders(u, spec, o, order) {
     const list = visibleInRange(u, contacts, spec, maxR, gun.minRange / FP, !!gun.antiAir);
     const tgt = pickTarget(list);
     if (tgt) {
+      const rec = trackAimTarget(u, tgt, o);
       const pred = predictPos(tgt, u, spec);
       order.aimAt = pred;
       const err = Math.abs(angDiff(u.turret, angleTo(u.x, u.y, pred[0], pred[1])));
       const splashT = (gun.splash || 0) / FP;
       const clear = lineClear(u, pred[0], pred[1], o, 0.35) &&
         !(splashT > 0 && nearFriend(pred[0], pred[1], u, o, splashT + 0.5));
-      if (u.reload === 0 && u.ammo !== 0 && clear) {
+      const settled = o.tick - rec.firstTick >= AIM_DELAY_TICKS;
+      if (settled && u.reload === 0 && u.ammo !== 0 && clear) {
         // Moving/turning the hull adds deterministic spread (mbt: ±3.5°).
         // - stationary: wait for a tight turret alignment (half aimTolerance) and zero dispersion;
         // - moving, close range: keep moving, target is big enough for the normal tolerance;
@@ -800,13 +866,6 @@ function metaDroneOrder(d, spec, o, contacts, centroid, order) {
 function tickMeta(o) {
   const orders = [];
   const contacts = o.contacts || [];
-  for (const c of contacts) {
-    SEEN_KINDS.add(c.kind);
-    ENEMY_MEM.set(c.id, { id: c.id, kind: c.kind, x: c.x, y: c.y, tick: o.tick });
-  }
-  for (const [id, m] of Array.from(ENEMY_MEM.entries())) {
-    if (o.tick - m.tick > 320) ENEMY_MEM.delete(id);
-  }
   const missiles = o.units.filter(u => u.alive && u.kind === "missile").slice().sort((a, b) => a.id - b.id);
   const drones = o.units.filter(u => u.alive && u.kind === "drone").slice().sort((a, b) => a.id - b.id);
   updateMetaObjective(o);
@@ -1001,14 +1060,21 @@ globalThis.controller = {
       HOME_FIELD = buildField(sp[0], sp[1]);
     }
     stall.clear();
+    AIM_TRACK.clear();
+    ENEMY_MEM.clear();
+    AIM_DELAY_TICKS = Math.max(4, Math.round((R.tickHz || 20) * 1.0));
     META = (h.units || []).some(u => u.kind === "missile") && (h.units || []).some(u => u.kind === "drone");
     if (META) setupMeta(h);
   },
 
   tick(o) {
+    rememberContacts(o);
     if (META) return tickMeta(o);
     const orders = [];
     updateAssignments(o);
+    for (const [id, rec] of Array.from(AIM_TRACK.entries())) {
+      if (o.tick - rec.lastTick > 8) AIM_TRACK.delete(id);
+    }
     for (const u of o.units) {
       if (!u.alive) continue;
       const spec = R.units[u.kind];
@@ -1047,6 +1113,10 @@ globalThis.controller = {
 
       // weapons (also sets aimAt); returns true when the hull should halt to shoot
       const wantHalt = fireOrders(u, spec, o, order);
+      if (!order.aimAt && !order.fire && order.target === undefined) {
+        const pre = preaimPoint(u, spec, o);
+        if (pre) order.aimAt = pre;
+      }
       engineerAbilities(u, o, order);
 
       let reversing = false;
