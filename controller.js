@@ -694,9 +694,9 @@ function metaSoftKind(kind) {
 }
 
 function metaTargetPriority(kind) {
+  if (kind === "drone") return 110;
   if (kind === "missile") return 100;
   if (kind === "artillery") return 90;
-  if (kind === "drone") return SEEN_KINDS.has("missile") ? 85 : 45;
   if (kind === "mbt") return 70;
   if (kind === "apc") return 60;
   if (kind === "scout") return 50;
@@ -814,7 +814,7 @@ function metaDroneOrder(d, spec, o, contacts, centroid, order) {
       if (dd < bd) { bd = dd; focal = c; }
     }
     const seesAny = contacts.some(c => c.seenBy && c.seenBy.indexOf(d.id) >= 0);
-    const rad = (focal.kind === "scout" || focal.kind === "apc" || focal.kind === "engineer") ? 24 : 21;
+    const rad = (focal.kind === "scout" || focal.kind === "apc" || focal.kind === "engineer") ? 24 : (SEEN_KINDS.has("missile") ? 34 : 21);
     let dx = d.x - focal.x, dy = d.y - focal.y;
     let dist = Math.hypot(dx, dy) / FP;
     if (dist < 0.5) {
@@ -823,9 +823,9 @@ function metaDroneOrder(d, spec, o, contacts, centroid, order) {
     }
     const bearing = Math.atan2(dy, dx);
     // Hold the current bearing and distance so LOS stays continuous for the 50-tick
-    // missile lock. If this drone currently sees an enemy, do not back off; if it
-    // sees nothing, close in along the bearing to reacquire.
-    const wantR = seesAny ? clamp(dist, 7, rad) : 10;
+    // missile lock. Against enemy missiles, keep sensor-edge separation so our
+    // missiles can engage before the enemy gets a free first lock.
+    const wantR = SEEN_KINDS.has("missile") ? (seesAny ? clamp(dist, 28, rad) : Math.min(rad, 28)) : (seesAny ? clamp(dist, 7, rad) : 10);
     gx = focal.x + Math.cos(bearing) * wantR * FP;
     gy = focal.y + Math.sin(bearing) * wantR * FP;
     // stay outside anti-air gun range of nearby scouts/APCs/engineers
